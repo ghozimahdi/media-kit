@@ -46,32 +46,52 @@ class AndroidVideoController extends PlatformVideoController {
   }
 
   /// Listener for updating the --wid property.
+  ///
+  /// The native side can report a new surface (`VideoOutput.Resize`) after
+  /// [Player.dispose] has marked the player disposed but before the release
+  /// hooks remove this listener, and a run already waiting on [lock] can
+  /// resume after it. Commanding the player then throws
+  /// `[Player] has been disposed` from an un-awaited listener, which reaches
+  /// the zone as an uncaught error. A disposed player has no surface left to
+  /// configure, so such a run is skipped.
   Future<void> widListener() {
     return lock.synchronized(() async {
-      final width = rect.value?.width.toInt() ?? 1;
-      final height = rect.value?.height.toInt() ?? 1;
-      final androidSurfaceSizeValue = [width, height].join('x');
-      final widValue = wid.value?.toString() ?? '0';
-      // When --wid is 0, vo=null is required to avoid SIGSEGV.
-      final voValue = widValue == '0' ? 'null' : configuration.vo!;
-      final vidValue = widValue == '0' ? 'no' : 'auto';
-      // It is important to re-initialize --vo after --android-surface-size.
-      await setProperty('vo', 'null');
-      await setProperties(
-        {
-          // ORDER IS IMPORTANT.
-          'android-surface-size': androidSurfaceSizeValue,
-          'wid': widValue,
-          'vo': voValue,
-          // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
-          // Not doing so causes error "Could not open codec." & video never gets rendered.
-          if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
-        },
-      );
-      // Instead of seeking to the start (Duration.zero), seek to the current playback position
-      // without jumping the user to the start of the media.
-      final currentPosition = player.state.position;
-      await player.seek(currentPosition);
+      if (platform.disposed) {
+        return;
+      }
+      try {
+        final width = rect.value?.width.toInt() ?? 1;
+        final height = rect.value?.height.toInt() ?? 1;
+        final androidSurfaceSizeValue = [width, height].join('x');
+        final widValue = wid.value?.toString() ?? '0';
+        // When --wid is 0, vo=null is required to avoid SIGSEGV.
+        final voValue = widValue == '0' ? 'null' : configuration.vo!;
+        final vidValue = widValue == '0' ? 'no' : 'auto';
+        // It is important to re-initialize --vo after --android-surface-size.
+        await setProperty('vo', 'null');
+        await setProperties(
+          {
+            // ORDER IS IMPORTANT.
+            'android-surface-size': androidSurfaceSizeValue,
+            'wid': widValue,
+            'vo': voValue,
+            // It is important to re-initialize --vid in-case of --vo=mediacodec_embed.
+            // Not doing so causes error "Could not open codec." & video never gets rendered.
+            if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
+          },
+        );
+        // Instead of seeking to the start (Duration.zero), seek to the current playback position
+        // without jumping the user to the start of the media.
+        final currentPosition = player.state.position;
+        await player.seek(currentPosition);
+      } on AssertionError catch (error) {
+        // Disposal can also land between the awaits above (seek waits on the
+        // player's own lock, which dispose holds). Only that case is benign.
+        if (!platform.disposed ||
+            error.message != '[Player] has been disposed') {
+          rethrow;
+        }
+      }
     });
   }
 
