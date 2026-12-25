@@ -4,6 +4,7 @@
 /// All rights reserved.
 /// Use of this source code is governed by MIT license that can be found in the LICENSE file.
 import 'dart:ffi';
+import 'dart:isolate';
 
 import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
 import 'package:media_kit/src/player/native/core/execmem_restriction.dart';
@@ -38,6 +39,18 @@ class Initializer {
     Future<void> Function(Pointer<generated.mpv_event>) callback, {
     Map<String, String> options = const {},
   }) async {
+    // Backport of media-kit/media-kit#1490 (fixes #1443, #1477) onto 1.2.6.
+    // A `NativeCallable` trampoline is deleted together with the isolate that
+    // created it, but libmpv's core thread can outlive it: right after
+    // [Player.dispose] closes the callable (mpv_terminate_destroy runs later),
+    // or when the engine is destroyed while a [Player] is alive. The next
+    // wakeup then aborts the process with "Callback invoked after it has been
+    // deleted" (SIGABRT in DLRT_GetFfiCallbackMetadata). The isolate based
+    // implementation has no native -> Dart callback: events arrive as port
+    // messages, and a message to an isolate that is gone is dropped.
+    if (_isMainIsolate()) {
+      return InitializerIsolate().create(callback, options: options);
+    }
     if (!isExecmemRestricted) {
       return InitializerNativeCallable(mpv).create(callback, options: options);
     } else {
@@ -47,10 +60,19 @@ class Initializer {
 
   /// Disposes [Pointer<mpv_handle>].
   void dispose(Pointer<generated.mpv_handle> ctx) {
+    if (_isMainIsolate()) {
+      InitializerIsolate().dispose(mpv, ctx);
+      return;
+    }
     if (!isExecmemRestricted) {
       InitializerNativeCallable(mpv).dispose(ctx);
     } else {
       InitializerIsolate().dispose(mpv, ctx);
     }
+  }
+
+  /// `main` for the root isolate in debug, profile and release builds.
+  static bool _isMainIsolate() {
+    return Isolate.current.debugName == 'main';
   }
 }
